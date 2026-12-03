@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 
 function Invoke-Checked {
     param([scriptblock] $Command)
-    & $Command
+    & $Command 2>&1 | Tee-Object -FilePath windows-validation/commands.log -Append
     if ($LASTEXITCODE -ne 0) {
         throw "Command failed with exit code ${LASTEXITCODE}: $Command"
     }
