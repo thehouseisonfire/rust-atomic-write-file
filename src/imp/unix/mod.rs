@@ -1,233 +1,189 @@
+// Directory-relative creation, linking, replacement and synchronization are
+// adapted from atomic-write-file 0.3.1, copyright Andrea Corbellini.
+use crate::{CommitPhase, OpenOptions, distinct_ascii_names, invalid_path};
 use nix::errno::Errno;
-use nix::fcntl::AtFlags;
-use nix::fcntl::OFlag;
-use nix::fcntl::open;
-use nix::fcntl::openat;
-use nix::fcntl::renameat;
-use nix::libc;
+use nix::fcntl::{OFlag, open, openat, renameat};
 use nix::sys::stat::Mode;
-use nix::sys::stat::fchmod;
-use nix::sys::stat::fstatat;
-use nix::sys::stat::mode_t;
-use nix::unistd::Gid;
-use nix::unistd::Uid;
-use nix::unistd::UnlinkatFlags;
-use nix::unistd::fchown;
-use nix::unistd::fsync;
-use nix::unistd::unlinkat;
+use nix::unistd::{UnlinkatFlags, fsync, unlinkat};
 use rand::RngExt;
-use rand::distr::Alphanumeric;
-use std::ffi::OsStr;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Result;
-use std::os::fd::AsFd;
-use std::os::fd::AsRawFd;
-use std::os::fd::BorrowedFd;
+use std::io;
 use std::os::fd::OwnedFd;
-use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::ffi::OsStringExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-#[cfg(all(target_os = "linux", feature = "unnamed-tmpfile"))]
-mod linux;
-
-#[cfg(all(target_os = "linux", feature = "unnamed-tmpfile"))]
-pub(crate) use self::linux::*;
-
-#[cfg(not(all(target_os = "linux", feature = "unnamed-tmpfile")))]
-mod generic;
-
-#[cfg(not(all(target_os = "linux", feature = "unnamed-tmpfile")))]
-pub(crate) use self::generic::*;
-
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum Preserve {
-    No,
-    Yes,
-    Try,
-}
-
-impl Preserve {
-    fn is_yes(&self) -> bool {
-        match self {
-            Self::No => false,
-            Self::Yes | Self::Try => true,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct OpenOptions {
-    pub(crate) read: bool,
-    pub(crate) mode: mode_t,
-    pub(crate) custom_flags: i32,
-    pub(crate) preserve_mode: bool,
-    pub(crate) preserve_owner: Preserve,
-}
-
-impl OpenOptions {
-    pub(crate) fn new() -> Self {
-        Self {
-            read: false,
-            mode: 0o666,
-            custom_flags: 0,
-            preserve_mode: true,
-            preserve_owner: Preserve::Try,
-        }
-    }
-}
-
-impl Default for OpenOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[repr(transparent)]
 #[derive(Debug)]
-pub(crate) struct Dir {
-    fd: OwnedFd,
+pub(crate) struct Staging {
+    dir: OwnedFd,
+    parent: PathBuf,
+    destination: OsString,
+    file: Option<File>,
+    name: Option<OsString>,
 }
 
-impl Dir {
-    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let fd = open(
-            path.as_ref(),
+impl Staging {
+    pub(crate) fn open(
+        options: &OpenOptions,
+        path: &Path,
+        explicit: Option<&OsStr>,
+    ) -> io::Result<Self> {
+        let leaf = path
+            .as_os_str()
+            .as_bytes()
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .unwrap_or_default();
+        check_component(OsStr::from_bytes(leaf))?;
+        let path = std::path::absolute(path)?;
+        let destination = path.file_name().expect("validated leaf").to_owned();
+        let parent = path.parent().expect("absolute path with a leaf").to_owned();
+        if let Some(name) = explicit {
+            check_component(name)?;
+            distinct_ascii_names(&destination, name)?;
+        }
+        let dir = open(
+            &parent,
             OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
             Mode::empty(),
         )?;
-        Ok(Self { fd })
-    }
-}
-
-impl AsFd for Dir {
-    #[inline]
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-
-impl AsRawFd for Dir {
-    #[inline]
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-}
-
-struct RandomName {
-    buf: Vec<u8>,
-}
-
-impl RandomName {
-    const SUFFIX_SIZE: usize = 6;
-
-    fn new(base_name: &OsStr) -> Self {
-        let buf_len = 1 + base_name.len() + 1 + Self::SUFFIX_SIZE;
-        let mut buf = Vec::with_capacity(buf_len);
-        buf.push(b'.');
-        buf.extend_from_slice(base_name.as_bytes());
-        buf.push(b'.');
-        buf.extend_from_slice(&[0; Self::SUFFIX_SIZE]);
-        debug_assert_eq!(buf_len, buf.len());
-        Self { buf }
+        let mode = Mode::from_bits_truncate(options.mode as _);
+        let (file, name) = match explicit {
+            Some(name) => (create_named(&dir, name, mode)?, Some(name.to_owned())),
+            None => create_default(&dir, &destination, mode)?,
+        };
+        Ok(Self {
+            dir,
+            parent,
+            destination,
+            file: Some(file),
+            name,
+        })
     }
 
-    fn next(&mut self) -> &OsStr {
-        let mut rng = rand::rng();
-        let buf_len = self.buf.len();
-        let suffix = &mut self.buf[buf_len - RandomName::SUFFIX_SIZE..];
-        for c in suffix.iter_mut() {
-            *c = rng.sample(Alphanumeric);
+    pub(crate) fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("writer is live")
+    }
+
+    pub(crate) fn path(&self) -> Option<PathBuf> {
+        self.name.as_ref().map(|name| self.parent.join(name))
+    }
+
+    pub(crate) fn sync_staging(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::tests::phase(CommitPhase::SyncStaging)?;
+        self.file().sync_all()
+    }
+
+    pub(crate) fn prepare(&mut self) -> Result<(), (CommitPhase, io::Error)> {
+        #[cfg(all(target_os = "linux", feature = "unnamed-tmpfile"))]
+        if self.name.is_none() {
+            use nix::fcntl::AtFlags;
+            use nix::unistd::{fdatasync, linkat};
+            use std::os::fd::AsRawFd;
+
+            let file = self.file.as_ref().expect("writer is live");
+            let source = format!("/proc/self/fd/{}", file.as_raw_fd());
+            #[cfg(test)]
+            crate::tests::phase(CommitPhase::PrepareStaging)
+                .map_err(|error| (CommitPhase::PrepareStaging, error))?;
+            let ((), name) = with_name(&self.destination, |name| {
+                linkat(
+                    &self.dir,
+                    source.as_str(),
+                    &self.dir,
+                    name,
+                    AtFlags::AT_SYMLINK_FOLLOW,
+                )
+            })
+            .map_err(|error| (CommitPhase::PrepareStaging, error))?;
+            self.name = Some(name);
+
+            // Some filesystems ignore sync on the inode until it has a name.
+            #[cfg(test)]
+            crate::tests::phase(CommitPhase::SyncStaging)
+                .map_err(|error| (CommitPhase::SyncStaging, error))?;
+            fdatasync(file).map_err(|error| (CommitPhase::SyncStaging, error.into()))?;
         }
-        OsStr::from_bytes(&self.buf)
+        Ok(())
     }
 
-    #[inline]
-    fn into_os_string(self) -> OsString {
-        OsString::from_vec(self.buf)
+    pub(crate) fn publish(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::tests::phase(CommitPhase::Publish)?;
+        let name = self.name.as_deref().expect("staging has been prepared");
+        renameat(&self.dir, name, &self.dir, self.destination.as_os_str())?;
+        self.name = None;
+        Ok(())
     }
-}
 
-fn create_temporary_file(
-    dir: &Dir,
-    opts: &OpenOptions,
-    name: &OsStr,
-) -> nix::Result<(File, OsString)> {
-    let access_mode = if opts.read {
-        OFlag::O_RDWR
-    } else {
-        OFlag::O_WRONLY
-    };
-    let flags = access_mode
-        | OFlag::O_CREAT
-        | OFlag::O_EXCL
-        | OFlag::O_CLOEXEC
-        | OFlag::from_bits_truncate(opts.custom_flags & !libc::O_ACCMODE);
-    let create_mode = Mode::from_bits_truncate(opts.mode);
+    pub(crate) fn sync_parent(&self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::tests::phase(CommitPhase::SyncParent)?;
+        fsync(&self.dir)?;
+        Ok(())
+    }
 
-    let mut random_name = RandomName::new(name);
-    let file = loop {
-        match openat(dir, random_name.next(), flags, create_mode) {
-            Ok(file_fd) => break File::from(file_fd),
-            Err(Errno::EEXIST) => continue,
-            Err(err) => return Err(err),
+    pub(crate) fn remove(&mut self) -> io::Result<()> {
+        self.file.take();
+        if let Some(name) = self.name.as_deref() {
+            unlinkat(&self.dir, name, UnlinkatFlags::NoRemoveDir)?;
+            self.name = None;
+            fsync(&self.dir)?;
         }
-    };
-
-    let temporary_name = random_name.into_os_string();
-    Ok((file, temporary_name))
-}
-
-fn rename_temporary_file(dir: &Dir, temporary_name: &OsStr, name: &OsStr) -> nix::Result<()> {
-    renameat(dir, temporary_name, dir, name)?;
-    fsync(dir)
-}
-
-fn remove_temporary_file(dir: &Dir, temporary_name: &OsStr) -> nix::Result<()> {
-    unlinkat(dir, temporary_name, UnlinkatFlags::NoRemoveDir)?;
-    fsync(dir)
-}
-
-fn maybe_ignore_eperm(result: nix::Result<()>, preserve: Preserve) -> nix::Result<()> {
-    match result {
-        Err(Errno::EPERM) => match preserve {
-            Preserve::Try => {
-                if Uid::effective().is_root() {
-                    result
-                } else {
-                    Ok(())
-                }
-            }
-            _ => result,
-        },
-        _ => result,
+        Ok(())
     }
 }
 
-fn copy_file_perms<P: AsRef<Path>>(
-    dir: &Dir,
-    copy_from: P,
-    copy_to: &File,
-    opts: &OpenOptions,
-) -> Result<()> {
-    let stat = match fstatat(dir, copy_from.as_ref(), AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(stat) => stat,
-        Err(Errno::ENOENT) => return Ok(()),
-        Err(err) => return Err(err.into()),
-    };
-    if opts.preserve_mode {
-        // On `androideabi`, `mode_t` is not `u32` but `u16`, hence the cast. This will truncate
-        // the higher bits, but that is fine as those bits can't have any effect.
-        #[allow(clippy::unnecessary_cast)]
-        let mode = Mode::from_bits_retain(stat.st_mode as mode_t);
-        fchmod(copy_to, mode)?;
-    }
-    if opts.preserve_owner.is_yes() {
-        let uid = Uid::from_raw(stat.st_uid);
-        let gid = Gid::from_raw(stat.st_gid);
-        maybe_ignore_eperm(fchown(copy_to, Some(uid), Some(gid)), opts.preserve_owner)?;
+fn check_component(name: &OsStr) -> io::Result<()> {
+    let raw = name.as_bytes();
+    if raw.is_empty() || raw == b"." || raw == b".." || raw.contains(&b'/') || raw.contains(&0) {
+        return Err(invalid_path("expected an ordinary sibling filename"));
     }
     Ok(())
+}
+
+fn create_named(dir: &OwnedFd, name: &OsStr, mode: Mode) -> nix::Result<File> {
+    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
+    openat(dir, name, flags, mode).map(File::from)
+}
+
+fn create_default(
+    dir: &OwnedFd,
+    destination: &OsStr,
+    mode: Mode,
+) -> io::Result<(File, Option<OsString>)> {
+    #[cfg(all(target_os = "linux", feature = "unnamed-tmpfile"))]
+    if Path::new("/proc/self/fd").is_dir() {
+        let flags = OFlag::O_WRONLY | OFlag::O_TMPFILE | OFlag::O_CLOEXEC;
+        match openat(dir, ".", flags, mode) {
+            Ok(fd) => return Ok((File::from(fd), None)),
+            Err(Errno::ENOTSUP | Errno::EISDIR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (file, name) = with_name(destination, |name| create_named(dir, name, mode))?;
+    Ok((file, Some(name)))
+}
+
+fn with_name<T>(
+    destination: &OsStr,
+    mut create: impl FnMut(&OsStr) -> nix::Result<T>,
+) -> io::Result<(T, OsString)> {
+    let mut rng = rand::rng();
+    for _ in 0..64 {
+        let name = OsString::from(format!(".87{:016x}", rng.random::<u64>()));
+        if name
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(destination.as_encoded_bytes())
+        {
+            continue;
+        }
+        match create(&name) {
+            Ok(value) => return Ok((value, name)),
+            Err(Errno::EEXIST) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(Errno::EEXIST.into())
 }

@@ -2,6 +2,7 @@ name: Crash Tests
 
 on:
   push:
+    branches-ignore: ['prototype/**']
   pull_request:
   workflow_dispatch:
 

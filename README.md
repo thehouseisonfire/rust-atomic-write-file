@@ -1,83 +1,47 @@
-# Atomic Write File
+# atomic-write-file-xplat
 
-[![Crate](https://img.shields.io/crates/v/atomic-write-file)](https://crates.io/crates/atomic-write-file) [![Documentation](https://img.shields.io/docsrs/atomic-write-file)](https://docs.rs/atomic-write-file/latest/atomic_write_file/) ![Build Status](https://img.shields.io/github/actions/workflow/status/andreacorbellini/rust-atomic-write-file/ci.yml) ![Crash Tests Status](https://img.shields.io/github/actions/workflow/status/andreacorbellini/rust-atomic-write-file/crash-tests.yml?label=crash%20tests) [![License](https://img.shields.io/crates/l/atomic-write-file)](https://choosealicense.com/licenses/bsd-3-clause/)
-
-This is a Rust crate that offers functionality to write and overwrite files
-*atomically*, that is: without leaving the file in an intermediate state.
-Either the new contents of the files are written to the filesystem, or the old
-contents (if any) are preserved.
-
-This crate implements two main structs: `AtomicWriteFile` and `OpenOptions`,
-which mimic the standard `std::fs::File` and `std::fs::OpenOptions` as much as
-possible.
-
-This crate supports all major platforms, including: Unix systems, Windows, and
-WASI.
-
-**This crate is throughly tested to ensure the integrity of the files it
-creates.** In particular, it ships with tests that simulate kernel panics on
-Linux and check the file contents afterwards. You can see those tests in action
-on the [dedicated GitHub workflow].
-
-[dedicated GitHub workflow]: https://github.com/andreacorbellini/rust-atomic-write-file/actions/workflows/crash-tests.yml
-
-## Motivation and Example
-
-Consider the following snippet of code to write a configuration file in JSON
-format:
+An independent prototype based on Andrea Corbellini's
+[atomic-write-file 0.3.1](https://github.com/andreacorbellini/rust-atomic-write-file/tree/v0.3.1).
+It retains upstream's BSD-3-Clause license and Unix publication machinery.
+The portable API streams a replacement into staging and reports which part of
+publication or synchronization failed.
 
 ```rust
+use atomic_write_file_xplat::AtomicWriteFile;
 use std::io::Write;
-use std::fs::File;
 
-let mut file = File::options()
-                    .write(true)
-                    .create(true)
-                    .open("config.json")?;
-
-writeln!(file, "{{")?;
-writeln!(file, "  \"key1\": \"value1\",")?;
-writeln!(file, "  \"key2\": \"value2\"")?;
-writeln!(file, "}}")?;
-```
-
-This code opens a file named `config.json`, truncates its contents (if the file
-already existed), and writes the JSON content line-by-line.
-
-If the code is interrupted before all of the `writeln!` calls are completed
-(because of a panic, or a signal is received, or the process is killed, or a
-filesystem error occurs), then the file will be left in a broken state: it will
-not contain valid JSON data, and the original contents (if any) will be lost.
-
-`AtomicWriteFile` solves this problem by placing the new contents into the
-destination file only after it has been completely written to the filesystem.
-The snippet above can be rewritten using `AtomicWriteFile` instead of `File` as
-follows:
-
-```rust
-use std::io::Write;
-use atomic_write_file::AtomicWriteFile;
-
-let mut file = AtomicWriteFile::options()
-                               .open("config.json")?;
-
-writeln!(file, "{{")?;
-writeln!(file, "  \"key1\": \"value1\",")?;
-writeln!(file, "  \"key2\": \"value2\"")?;
-writeln!(file, "}}")?;
-
+let mut file = AtomicWriteFile::open("checkpoint.bin")?;
+file.write_all(b"new snapshot")?;
 file.commit()?;
+# Ok::<(), std::io::Error>(())
 ```
 
-Note that this code is almost the same as the original, except that it now uses
-`AtomicWriteFile` instead of `File` and there's an additional call to
-`commit()`.
+Commit installs a new file object. Its metadata comes from staging. On Unix,
+the writer syncs staging, renames it within the open directory and syncs the
+directory. On Windows it uses an exclusive staging file, flushes it, closes
+its handle and requests a same-directory write-through move.
 
-If the code is interrupted early, before the call to `commit()`, the original
-file `config.json` will be left untouched. Only if the new contents are fully
-written to the filesystem, `config.json` will get them.
+Use `commit_detailed` when recovery depends on the failure boundary.
 
-## Documentation
+| Outcome | Recovery |
+| --- | --- |
+| `NotPublished` | Start over from the input or inspect retained staging. |
+| `Unknown` | Reopen the destination under application coordination before retrying. Remaining staging is preserved. |
+| `Published` | Handle the synchronization failure with the new file already installed. |
 
-Reference, examples, internal details, and limitations are all available on
-[docs.rs/atomic-write-file](https://docs.rs/atomic-write-file).
+The ordinary API owns staging and attempts to remove it when dropped. Use
+explicit sibling names only when your application already owns the recovery
+procedure. Coordinate cleanup with writers and treat every diagnostic path
+as a name that may have been reused.
+
+The contract assumes trusted directories and coordinated writers. Windows
+process-interruption claims are limited to qualified local fixed NTFS roots.
+The Windows path API accepts ordinary relative and drive-absolute paths and
+local extended-length paths. UNC and device namespaces are outside the
+supported profile. File and directory sync requests do not guarantee survival
+of arbitrary power loss.
+
+Rust 1.85 or newer. The prototype supports Unix and Windows. The
+`unnamed-tmpfile` feature is enabled by default and uses Linux unnamed
+staging where supported. Explicit staging always uses exclusive named
+creation.

@@ -1,5 +1,13 @@
 # Changelog
 
+## atomic-write-file-xplat 0.1.0 prototype
+
+- Add native Windows staging and publication, with explicit commit outcomes.
+- Expose a streaming writer, named staging, and opt-in staging retention.
+- Keep directory-relative Unix publication and distinguish a post-rename sync
+  failure from an uncertain publication.
+- Keep the original BSD-3-Clause license and upstream history.
+
 ## atomic-write-file 0.3.0
 
 * Updated dependency on `rand` to version 0.10 (contributed by

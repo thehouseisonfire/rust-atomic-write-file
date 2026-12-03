@@ -1,30 +1,35 @@
 [package]
-name = "atomic-write-file"
-version = "0.3.1"
+name = "atomic-write-file-xplat"
+version = "0.1.0"
 authors = ["Andrea Corbellini <corbellini.andrea@gmail.com>"]
 edition = "2024"
 rust-version = "1.85"
 license = "BSD-3-Clause"
-
-description = "Write files atomically to a file system"
-repository = "https://github.com/andreacorbellini/rust-atomic-write-file"
-
+description = "Streaming single-file replacement with explicit publication outcomes"
+repository = "https://github.com/thehouseisonfire/rust-atomic-write-file"
 keywords = ["file", "atomic", "write"]
 categories = ["filesystem"]
+exclude = [".gitlab-ci.yml", "Cross.toml", "crash-tests/"]
 
 [dependencies]
-rand = { version = "0.10.2" }
+rand = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", features = ["fs", "user"] }
+nix = { version = "0.31", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [features]
-default = []
-
+default = ["unnamed-tmpfile"]
 unnamed-tmpfile = []
 
-unstable-can_vector = []
-unstable-read_buf = []
-unstable-seek_stream_len = []
-unstable-unix_file_vectored_at = []
-unstable-write_all_vectored = []
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_System_Memory"] }
