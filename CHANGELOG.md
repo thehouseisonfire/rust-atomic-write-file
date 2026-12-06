@@ -1,6 +1,6 @@
 # Changelog
 
-## atomic-write-file-xplat 0.1.0 prototype
+## atomic-write-file-xplat 0.1.0 - 2026-12-06
 
 - Add native Windows staging and publication, with explicit commit outcomes.
 - Expose a streaming writer, named staging, and opt-in staging retention.

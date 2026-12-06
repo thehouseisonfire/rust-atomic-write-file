@@ -1,6 +1,6 @@
 # atomic-write-file-xplat
 
-An independent prototype based on Andrea Corbellini's
+An independent fork based on Andrea Corbellini's
 [atomic-write-file 0.3.1](https://github.com/andreacorbellini/rust-atomic-write-file/tree/v0.3.1).
 It retains upstream's BSD-3-Clause license and Unix publication machinery.
 The portable API streams a replacement into staging and reports which part of
@@ -41,7 +41,7 @@ local extended-length paths. UNC and device namespaces are outside the
 supported profile. File and directory sync requests do not guarantee survival
 of arbitrary power loss.
 
-Rust 1.85 or newer. The prototype supports Unix and Windows. The
+Rust 1.85 or newer. The crate supports Unix and Windows. The
 `unnamed-tmpfile` feature is enabled by default and uses Linux unnamed
 staging where supported. Explicit staging always uses exclusive named
 creation.
