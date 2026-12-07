@@ -1,5 +1,9 @@
 # Changelog
 
+## atomic-write-file-xplat 0.1.1 - 2026-12-07
+
+- Clarify how to stream a replacement and recover from a commit error.
+
 ## atomic-write-file-xplat 0.1.0 - 2026-12-06
 
 - Add native Windows staging and publication, with explicit commit outcomes.
